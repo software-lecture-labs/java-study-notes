@@ -44,6 +44,7 @@
         <module>week13-http-boundary</module>
         <module>week14-application-server</module>
         <module>week15-jpa-persistence</module>
+        <module>week16-transactional-outbox</module>
     </modules>
 
     <dependencies>
