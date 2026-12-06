@@ -8,6 +8,8 @@ import com.lectures.business.design.sales.domain.OrderStatus;
 import com.lectures.business.design.shared.kernel.Address;
 import com.lectures.business.design.shared.kernel.DomainEvent;
 import com.lectures.business.design.shared.kernel.DomainException;
+import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaMethod;
 import com.tngtech.archunit.core.domain.JavaParameter;
 import com.tngtech.archunit.core.importer.ImportOption;
@@ -24,6 +26,7 @@ import jakarta.persistence.Entity;
 import jakarta.transaction.Transactional;
 import java.sql.Connection;
 import java.util.Optional;
+import static com.tngtech.archunit.base.DescribedPredicate.describe;
 import static com.tngtech.archunit.base.DescribedPredicate.not;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.INTERFACES;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
@@ -42,6 +45,8 @@ import java.util.List;
         packages = {"com.lectures.business.design.sales", "com.lectures.business.design.shared"},
         importOptions = ImportOption.DoNotIncludeTests.class)
 class ArchitectureTest {
+
+    private static final DescribedPredicate<JavaClass> RECORDS = describe("records", JavaClass::isRecord);
 
     // ADR-0003 permission matrix
     @ArchTest
@@ -169,7 +174,7 @@ class ArchitectureTest {
             .that().resideOutsideOfPackage("..sales.rest..")
             .should().dependOnClassesThat()
             .resideInAnyPackage("com.fasterxml.jackson..", "com.sun.net.httpserver..", "jakarta.validation..",
-                    "jakarta.ws.rs..", "jakarta.json..", "org.eclipse.microprofile.openapi..");
+                    "jakarta.ws.rs..", "org.eclipse.microprofile.openapi..");
 
     @ArchTest
     static final ArchRule api_knows_no_framework = noClasses()
@@ -217,7 +222,13 @@ class ArchitectureTest {
     @ArchTest
     static final ArchRule application_sees_only_repository_contracts = noClasses()
             .that().resideInAPackage("..sales.application..")
-            .should().dependOnClassesThat(resideInAPackage("..sales.persistence..").and(not(INTERFACES)));
+            .should().dependOnClassesThat(resideInAPackage("..sales.persistence..").and(not(INTERFACES)).and(not(RECORDS)));
+
+    // ADR-0012 Transactional outbox
+    @ArchTest
+    static final ArchRule json_binding_stays_at_the_edges = noClasses()
+            .that().resideOutsideOfPackages("..sales.rest..", "..sales.persistence..")
+            .should().dependOnClassesThat().resideInAPackage("jakarta.json..");
 
     private static ArchCondition<JavaMethod> observeDomainEventsOnlyAfterSuccess() {
         return new ArchCondition<>("observe domain events only after a successful commit") {
