@@ -3,7 +3,7 @@
 # Bölüm 15: JPA ile Persistence: Entity'ler, Eşleme ve İyimser Kilitleme
 
 <!-- nav:top:start -->
-[← Bölüm 14](java-chapter-14.md#top) · [İçindekiler](README.md#top)
+[← Bölüm 14](java-chapter-14.md#top) · [İçindekiler](README.md#top) · [Bölüm 16 →](java-chapter-16.md#top)
 <!-- nav:top:end -->
 
 Artık elimizde **JPA *(Java Persistence API)***'yı değerlendirebileceğimiz her şey var. Repository sözleşmeleri, **InMemory**, **H2** ve **PostgreSQL** üzerinde çalışan sözleşme testleri *(contract tests)*, transaction sınırını çizen bir `@Transactional` kullanım senaryosu ve tüm bunları çalıştıran uygulama sunucusu.
@@ -1634,5 +1634,5 @@ pwsh tools\race-confirm-cancel.ps1
 
 | ← Önceki Bölüm | İçindekiler | Sonraki Bölüm → |
 | :--- | :---: | ---: |
-| [Bölüm 14: Uygulama Sunucusuna Geçiş: CDI, JTA ve JAX-RS ile Payara Micro](java-chapter-14.md#top) | [Ders Notları](README.md#top) | |
+| [Bölüm 14: Uygulama Sunucusuna Geçiş: CDI, JTA ve JAX-RS ile Payara Micro](java-chapter-14.md#top) | [Ders Notları](README.md#top) | [Bölüm 16: Transactional Outbox: Domain Olaylarını Güvenilir Şekilde Dağıtmak](java-chapter-16.md#top) |
 <!-- nav:bottom:end -->
