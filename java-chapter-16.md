@@ -1551,7 +1551,97 @@ Kurduğumuz bu yapı tekrarları büyük ölçüde engellemekte ama tamamen değ
 
 Bu durumu ele almanın yolu dış servisin de idempotent olmasını garanti etmektir. Pek çok ödeme ve mesajlaşma servisi isteklerin başlık kısmında bir **idempotency key** kullanır ve aynı anahtarla gelen ikinci isteği yok sayar. Olay kimliği bu anahtar için en doğal aday. **CustomerNotifier** gerçek bir servise bağlandığında `eventId` değerini bu servise iletmek gerekecek.
 
-// DEVAM EDECEK
+## Mimari Kurallar ve ADR-0012
+
+Bu bölümde aldığımız kararları [ADR-0012-Transactional Outbox: Domain Olaylarının Güvenilir Teslimatı](docs/adr/ADR-0012.md) isimli belgede toplayabiliriz. Kararlardan biri `ADR-0010` belgesini güncelliyor. Domain olayları artık kullanım senaryosunun transaction'ında CDI katmanına yayınlanmıyor ve gözlemciler `AFTER_SUCCESS` aşamasında çalışmıyor. `JSON-B` de artık sadece `rest` paketinde değil. Önceki bölümlerde yaptığımız gibi `ADR-0010`'a bir not düşüp, yeni kararı `ADR-0012`'de yazarak hareket edebiliriz.
+
+Önceki bölümlerden farklı olarak mimari kuralları bölüm boyunca, ihtiyaç duydukça ekledik. **ArchitectureTest** sınıfında bu bölümle birlikte değişen kuralları aşağıdaki tablo ile özetleyelim.
+
+| **Kural *(ArchRule alanı)*** | **Değişiklik** | **Neyi doğrular?** |
+| --- | :---: | --- |
+| **web_libraries_stay_in_rest** | Güncellendi | `jakarta.json..` listeden çıkarıldı. `JAX-RS`, Bean Validation ve MicroProfile OpenAPI hala yalnızca `rest` paketinde. |
+| **json_binding_stays_at_the_edges** | Yeni | `JSON-B`'yi yalnızca `rest` ve `persistence` paketlerinin kullandığını doğrular. Domain ve application paketleri JSON'u tanımaz. |
+| **application_sees_only_repository_contracts** | Güncellendi | `application` paketi `persistence` paketinden arayüzlerin yanında record'ları da *(`OutboxMessage`)* görebiliyor. |
+| **domain_event_observers_wait_for_commit** | Kaldırıldı | Gözlemciler artık commit işlemini beklemiyor. |
+| **domain_event_observers_run_inside_delivery** | Yeni | Domain olayı gözlemcilerinin `IN_PROGRESS` aşamasında, yani teslimat transaction'ının içinde çalıştığını doğrular. Aksi halde gözlemcinin hatası yakalanamaz ve mesaj teslim edilmiş sayılır. |
+| **only_outbox_delivery_fires_domain_events** | Yeni | **Event** nesnesini yalnızca **OutboxDelivery** sınıfının kullandığını doğrular. Olayları doğrudan CDI'a yayınlayan bir sınıf outbox'ı tamamen devre dışı bırakırdı. |
+| **domain_event_observers_are_idempotent** | Yeni | Domain olaylarını gözlemleyen her sınıfın **IdempotentReceiver** kullandığını doğrular. |
+
+Mimari testleri bir kez daha çalıştırıp sonuçlardan emin olalım.
+
+```powershell
+# src\week16-transactional-outbox klasöründe
+mvn -pl quality/architecture-tests -am test "-Dtest=ArchitectureTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+```
+
+Önceki bölümden bu bölüme kadar olan değişiklikleri de şöyle özetleyebiliriz.
+
+| **Paket / Modül** | **Bölüm 15** | **Bölüm 16** |
+| --- | --- | --- |
+| `shared-kernel` | `DomainEvent` bir işaret arayüzü | `DomainEvent` olay kimliğini de *(`eventId`)* veriyor |
+| `sales.domain` | Olay record'ları | Olay record'ları kimlik de taşıyor. **Order** sınıfı değişmiyor |
+| `sales.api` | DTO'lar ve `OrderingFacade` | Değişmedi |
+| `sales.application` | `CdiDomainEventPublisher`, `AFTER_SUCCESS` gözlemcileri | `OutboxDomainEventPublisher`, `OutboxDispatcher`, `OutboxDelivery`, `IdempotentReceiver`. Gözlemciler teslimat transaction'ında çalışıyor |
+| `sales.persistence` | Sipariş ve müşteri repository'leri | `OutboxRepository`, `ProcessedMessageRepository` ve JPA ile in-memory implementasyonları, `OrderEventJson` |
+| `sales.rest` | `JAX-RS` kaynağı | Değişmedi |
+| `app` | `SalesStartup` migration'ları çalıştırıyor | `SalesStartup` göndericiyi de başlatıyor. `LoggingCustomerNotifier` kapatılıp açılabiliyor |
+| Şema | V1, V2, V3 | `V4__create_outbox.sql`, `V5__create_processed_messages.sql` |
+
+Bölümün başındaki tabloya geri dönelim. Commit'ten sonra bildirim gönderdiğimizde bildirim servisi çalışmıyorsa ya da sunucu çökerse bildirim kayboluyordu. Artık olay siparişle birlikte veritabanına yazılıyor, servis geri gelene kadar bekliyor ve kaybolmuyor. Bunun bedeli, aynı olayın birden fazla kez teslim edilebilmesi. Bu bedeli de alıcıları **idempotent** yaparak karşılıyoruz. Bu bölüm boyunca **OrderService** sınıfında herhangi bir değişiklik olmadı.
+
+---
+
+## Bölüm Soruları
+
+1. Olay yayıncısı şu an olayları aynı uygulamanın içindeki gözlemcilere teslim ediyor. Olayları bir mesaj kuyruğuna *(RabbitMQ gibi)* yayınlamak isteseydik **OutboxDelivery** sınıfında ne değişirdi? Kuyruğa yazma başarılı olup outbox'ın işaretlenmesi başarısız olursa ne olurdu?
+2. `outbox` ve `processed_messages` tabloları sürekli büyüyor. Teslim edilmiş mesajlar ne zaman ve nasıl silinmeliler? `processed_messages` kayıtları silinirse, çok gecikmiş bir olay için tekrardan teslimat talebi geldiğinde ne olur? Kayıtların saklama süresi nasıl belirlenmelidir? *(İlgili stratejileri araştıralım)*
+3. Mesajlar süresiz deneniyor. Bir mesajın teslimatı kalıcı olarak başarısız olursa *(örneğin okunamayan bir payload)* aynı siparişin sonraki tüm mesajları da sırasını bekliyor *(head-of-line blocking durumu)*. Belirli bir deneme sayısından sonra mesajı bir **dead letter** durumuna almak için şemada ve **OutboxDelivery** sınıfında neler değişmeli? Böyle bir mesaj nasıl fark edilir ve nasıl yeniden denenir?
+4. Outbox'ı belirli aralıklarla sorgulayan *(polling)* bir yayıncı nesne yazdık. **Change Data Capture** yaklaşımında *(Debezium, PostgreSQL mantıksal replikasyonu)* outbox tablosundaki değişiklikler veritabanının işlem günlüğünden *(transaction log)* okunur. İki yaklaşımı gecikme, veritabanı yükü ve işletme maliyeti açısından karşılaştıralım.
+5. Uygulamanın ikinci bir örneğini farklı bir portla *(`--port 8081`)* başlatalım. İki örnek de açılışta migration'ları çalıştırmayı ve göndericiyi başlatmayı deneyecek. **Flyway** bu durumda nasıl bir davranış sergiler? *(Race condition simülasyonunu çalıştırıp iki örneğin log'larında mesajların nasıl paylaşıldığını inceleyelebiliriz)*
+6. **CustomerNotifier** gerçek bir SMS servisine bağlandığında olay kimliğini *(event Id)* bu servise bir **idempotency key** olarak iletmemiz gerekiyor. **CustomerNotifier** arayüzünün imzası nasıl değişmeli? Olay kimliği yerine bildirim için ayrı bir kimlik üretmek hangi durumlarda daha doğru olur?
+7. **OrderShipped** olayına yeni bir alan *(örneğin kargo takip numarası)* eklendiğini düşünelim. Outbox'ta eski formatta bekleyen mesajlar ne olacak? `event_type` kolonuna bir sürüm eklemek *(`OrderShipped.v2`)* ile okuma sırasında eski formatı yenisine çeviren bir **upcaster** yazmak arasındaki farkları tartışalım.
+8. Göndericinin çalışma aralığı anotasyonla birlikte sabitlendi *(`*/5 * * * * *`)*. Bu aralığı MicroProfile Config ile yapılandırılabilir hale getirmek için ne yapabiliriz?
+9. Tekrar deneme mantığını kendimiz yazdık. MicroProfile Fault Tolerance'ın `@Retry` ve `@CircuitBreaker` anotasyonları bu ihtiyacı karşılar mıydı? Bellekte yapılan bir retry işlemi ile outbox'ta kalıcı olarak saklanan bir retry işlemi arasındaki fark nedir?
+
+## Bu bölümün kodu
+
+- [week16-transactional-outbox](src/week16-transactional-outbox)
+
+```powershell
+cd src\week16-transactional-outbox
+
+# Bu bölümdeki tüm modüllerin testleri (Docker yoksa PostgreSQL testleri atlanır)
+mvn clean install
+
+# Yalnızca outbox ve idempotent alıcı testleri
+mvn -pl sales -am test "-Dtest=*OutboxRepositoryTest,*ProcessedMessageRepositoryTest,OutboxDeliveryTest,IdempotentReceiverTest,OrderEventJsonTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+
+# Yalnızca mimari testler
+mvn -pl quality/architecture-tests -am test "-Dtest=ArchitectureTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+```
+
+Uygulamayı **Payara Micro** üzerinde çalıştırmak için kök klasördeki **PostgreSQL** konteynerini başlatıp **WAR** dosyasını yüklemek yeterli. **Flyway** açılışta **V4** ve **V5** migration'larını uygular ve ardından yayıncı için zamanlayıcı ayarlanır.
+
+```powershell
+docker compose up -d
+cd src\week16-transactional-outbox
+mvn clean install
+java -jar C:\payara-micro\payara-micro-7.2026.8.jar --nocluster --systemProperties payara\local.properties --deploy app\target\sales.war
+```
+
+Bildirim servisini kapatıp açmak için uygulama çalışırken ikinci bir terminalde, `src\week16-transactional-outbox` klasöründe aşağıdaki komutları kullanabiliriz.
+
+```powershell
+New-Item payara\notifier-down -ItemType File
+Remove-Item payara\notifier-down
+```
+
+Outbox'ın ve işlenen mesajların durumunu görmek içinse aşağıdaki docker komutlarını kullanabiliriz.
+
+```powershell
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "SELECT seq_no, aggregate_id, event_type, attempts, next_attempt_at, published_at, last_error FROM outbox ORDER BY seq_no DESC LIMIT 10"
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "SELECT message_id, receiver, processed_at FROM processed_messages ORDER BY processed_at DESC LIMIT 10"
+```
 
 <!-- nav:bottom:start -->
 ---
