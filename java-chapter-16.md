@@ -96,7 +96,7 @@ Dosyanın varlığı her bildirimde yeniden kontrol edildiği için iki komut ar
 Uygulamayı derleyip Payara'yı başlatalım.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 mvn clean install
 java -jar C:\payara-micro\payara-micro-7.2026.8.jar --nocluster --systemProperties payara\local.properties --deploy app\target\sales.war
 ```
@@ -104,7 +104,7 @@ java -jar C:\payara-micro\payara-micro-7.2026.8.jar --nocluster --systemProperti
 İkinci bir terminalde bir sipariş oluşturup onaylayalım. Ardından bildirim servisini kapatıp siparişi kargolayalım ve servisi tekrar açalım.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 $base = "http://localhost:8080/sales/api/orders"
 $body = '{"customerId":"VINET","lines":[{"productId":11,"unitPrice":14.00,"quantity":1}]}'
 $id = ($body | curl.exe -s -X POST $base -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json).orderId
@@ -592,7 +592,7 @@ static final ArchRule application_sees_only_repository_contracts = noClasses()
 Geldiğimiz bu noktada testleri çalıştırıp durumu kontrol edelim.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 mvn clean install
 mvn -pl sales -am test "-Dtest=OrderEventJsonTest,InMemoryOutboxRepositoryTest,JpaOutboxRepositoryTest,PostgresOutboxRepositoryTest" "-Dsurefire.failIfNoSpecifiedTests=false"
 ```
@@ -604,7 +604,7 @@ mvn -pl sales -am test "-Dtest=OrderEventJsonTest,InMemoryOutboxRepositoryTest,J
 Payara'yı başlatalım. Açılışta Flyway yeni migration'ı uygulayacak ve log'da `sales schema at version 4` satırını göreceğiz. İkinci terminalde, önceki adımdaki gibi bildirim servisi kapalıyken bir siparişi onaylayıp kargolayalım.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 $base = "http://localhost:8080/sales/api/orders"
 $body = '{"customerId":"VINET","lines":[{"productId":11,"unitPrice":14.00,"quantity":1}]}'
 $id = ($body | curl.exe -s -X POST $base -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json).orderId
@@ -1016,7 +1016,7 @@ void claimsSkipLockedRows() {
 Aynı testi H2 ile çalışan **JpaOutboxRepositoryTest** sınıfında da deneyelim ama öncesinde dosyanın bir yedeğini alalım.Denemeden sonra dosyayı bu yedekle eski haline döndüreceğiz.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 $test = "sales\src\test\java\com\lectures\business\design\sales\persistence\JpaOutboxRepositoryTest.java"
 Copy-Item $test "$env:TEMP\JpaOutboxRepositoryTest.java.bak"
 ```
@@ -1097,7 +1097,7 @@ Bu sefer `Tests run: 7, Failures: 0` görmemiz gerekiyor.
 Bölümdeki testleri Docker ortamı ayaktayken çalıştırmakta yarar var.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 mvn clean install
 mvn -pl sales -am test "-Dtest=*OutboxRepositoryTest,OutboxDeliveryTest" "-Dsurefire.failIfNoSpecifiedTests=false"
 ```
@@ -1154,7 +1154,7 @@ docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "DROP T
 Yukarıda yapmış olduğumuz denemeler sonrası payara başlatıp açılış loglarını incelemekte yarar var. Özellikle `outbox dispatcher scheduled` satırının hemen ardından gelen ifadeler incelemeye değer.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 mvn clean install
 java -jar C:\payara-micro\payara-micro-7.2026.8.jar --nocluster --systemProperties payara\local.properties --deploy app\target\sales.war
 ```
@@ -1166,7 +1166,7 @@ java -jar C:\payara-micro\payara-micro-7.2026.8.jar --nocluster --systemProperti
 Şimdi bölümün başındaki denemeyi tekrar etmekte fayda var. Sipariş oluşturup onaylayalım, bildirim servisini kapatıp siparişi kargolayalım. Bu sefer servisi hemen açmayalım.
 
 ```powershell
-cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+# src\week16-transactional-outbox klasöründe
 $base = "http://localhost:8080/sales/api/orders"
 $body = '{"customerId":"VINET","lines":[{"productId":11,"unitPrice":14.00,"quantity":1}]}'
 $id = ($body | curl.exe -s -X POST $base -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json).orderId
