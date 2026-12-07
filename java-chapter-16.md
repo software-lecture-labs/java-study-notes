@@ -1197,6 +1197,360 @@ Denemeler sırasındaki bekleme süresine göre outbox tablosundaki `next_attemp
 
 Bu arada loglarda başka bir sorun daha gözlemlenebilir. `... shipped on 2026-12-07` satırının defalarca yazıldığını fark edebiliriz. Aynı olayın iki gözlemcisi var. **OrderActivityLog** her denemede başarılı olurken **ShipmentNotificationHandler** ise birkaç sefer üst üste başarısız oldu. Mesaj bir bütün olarak tekrar denendiği için başarılı olan gözlemci de her seferinde tekrar çalışmış görünüyor. Outbox, *"en az bir kez"* *(at-least-once)* teslimat garantisi verirken, *"tam olarak bir kez"* *(exactly-once)* şeklinde bir garanti vermiyor. Bir log satırının tekrar yazılması okunurluğu zorlaştırması ve log tablosunu şişirmesi dışında zararsız diyebiliriz lakin müşteriye iki kez SMS gönderilmesi ya da bir faturanın iki kez kesilmesi ciddi sonuçlara neden olurdu. Bir sonraki adımda alıcıları bu duruma karşı korunacak şekilde **idempotent** hale getirmenin yolunu ele alacağız.
 
+## Aynı Olayı İki Kez Almak: İdempotent Alıcılar
+
+*"Tam olarak bir kez"* *(exactly-once)* teslimat, veritabanı ile dış dünya arasında dağıtık bir transaction düzeneği olmadan mümkün değil. Bunun yerine alıcıları aynı mesajı ikinci kez aldıklarında bunu tanıyacak ve hiçbir şey yapmayacak şekilde geliştirebiliriz. Bu davranış **idempotency** olarak adlandırılmakta. İdempotent bir işlem kaç kez çalıştırılırsa çalıştırılsın sonucu sadece bir kez çalıştırılmış gibidir. Bunun için iki şeye ihtiyacımız var.
+
+1. Her olayın değişmeyen bir kimliği olmalı. Alıcı *"bu olayı daha önce gördüm mü?"* sorusunu ancak böyle sorabilir.
+2. Her alıcı işlediği olayları bir yere not etmeli.
+
+### Olay Kimliği
+
+Şu ana kadar domain olaylarımızın bir kimliği yoktu. Outbox'taki `message_id` kolonu ise outbox'a yazılırken üretiliyordu ve gözlemciler bu değeri görmüyordu. Olaylara kimlik vermek yaygın kullanılan yaklaşımlardan birisi. Örneğin olayları sistemler arasında taşımak için kullanılan **CloudEvents** spesifikasyonunda `id` alanı zorunlu. Kimlik, olayın oluştuğu anda verilmeli ve olay nereye giderse gitsin onunla birlikte taşınmalı. Bu nedenle **DomainEvent** arayüzüne bir `eventId` alanı eklemeliyiz.
+
+```java
+public interface DomainEvent {
+
+    UUID eventId();
+}
+```
+
+Üç olay record'u da birer **eventId** bileşeni alacak şekilde değiştirilmeli. **OrderConfirmed** sınıfı aşağıdaki gibi değiştirilebilir. Diğerlerini de benzer şekilde değiştirmemiz yeterli olacaktır.
+
+```java
+public record OrderConfirmed(UUID eventId, OrderId orderId, CustomerId customerId, Money total) implements OrderEvent {
+
+    public OrderConfirmed {
+        Objects.requireNonNull(eventId, "eventId must not be null");
+    }
+
+    public OrderConfirmed(OrderId orderId, CustomerId customerId, Money total) {
+        this(UUID.randomUUID(), orderId, customerId, total);
+    }
+}
+```
+
+İkinci constructor yeni ve rastgele bir kimlik üretiyor. **Order** sınıfı olayları bu constructor ile oluşturduğu için aggregate'te tek satır değişmeyecektir. Varsayılan yapıcı metod ise kimliği hazır olan olayı yeniden oluşturmak için kullanılıyor *(outbox'tan okurken ya da testlerde)*. Bu arada Domain halen daha hiçbir framework'ü tanımıyor ki bu en baştan koyduğumu kurallardan birisiydi *(`java.util.UUID` JDK'nın bir parçası)*.
+
+Olay kimliği kullanmanın iki sonucu var.
+
+- Outbox'taki `message_id` artık olayın kimliği görevini üstleniyor *(`entity.messageId = event.eventId()`)*. Bir başka deyişle outbox mesajı ile event aynı şeyi ifade ediyor.
+- **OrderEventJson** sınıfındaki record'lar `eventId` alanını da taşıyor. Olayı JSON'dan okurken kimliği payload'dan değil `message_id` kolonundan alıyoruz *(`fromJson(UUID eventId, String eventType, String json)`)*. Bu bölümün önceki adımlarında yazılan mesajların JSON'unda `eventId` yoktu. Kimliği kolondan aldığımız için bu eski mesajlar da okunabilirler. **OrderEventJsonTest** sınıfındaki `olderFormatWithoutEventId` testi bunu sabitliyor. JSON'un bir sözleşme olduğunu söylerken kastettiğimiz tam olarak buydu. Format değişirken tabloda bekleyen eski mesajları unutmamamız gerekiyor.
+
+Olay kimliğinin eklenmesi bazı testleri de etkileyecektir. Örneğin **OrderEventsTest** olayları eşitlik operatörü ile karşılaştırıyordu. Her olayın kimliği rastgele olduğu için karşılaştırmayı kimlik dışındaki alanlarla yapmamız gerekecek. Ayrıca her olayın kendine ait bir kimliği olduğunu doğrulayan `eventsHaveTheirOwnIds` testini de eklemekte yarar var.
+
+```java
+@Test
+@DisplayName("every event carries an identity of its own")
+void eventsHaveTheirOwnIds() {
+    Order order = draft();
+    order.confirm();
+    order.ship(LocalDate.of(1996, 7, 16));
+
+    assertThat(order.pullEvents()).extracting(OrderEvent::eventId).doesNotContainNull().doesNotHaveDuplicates();
+}
+```
+
+### İşlenen Mesajların Kayıt Altına Alınması
+
+İşlenen mesajları tutmak için yeni bir tabloya ihtiyacım var. Pek tabii bunun için de yeni bir migration versiyonu. `db/migration/sales` klasörüne beşinci migration dosyasını da aşağıdaki içerikle ekleyelim (`V5__create_processed_messages.sql`)
+
+```sql
+CREATE TABLE processed_messages (
+    message_id    UUID                      NOT NULL,
+    receiver      VARCHAR(60)               NOT NULL,
+    processed_at  TIMESTAMP WITH TIME ZONE  NOT NULL,
+    CONSTRAINT pk_processed_messages PRIMARY KEY (message_id, receiver)
+);
+```
+
+Birincil anahtar mesaj kimliği ve alıcı adından oluşuyor. Aynı mesajı her alıcı ayrı ayrı işliyor. **OrderActivityLog** bir mesajı işlemiş olabilir ama diğer yandan **ShipmentNotificationHandler** henüz işlememiş olabilir. *(Bu yaklaşım literatürde **Idempotent Consumer** ya da **Inbox** deseni olarak da geçer, araştıralım)*
+
+Repository sözleşmemiz sadece iki metottan oluşuyor.
+
+```java
+public interface ProcessedMessageRepository {
+
+    boolean isProcessed(UUID messageId, String receiver);
+
+    void markProcessed(UUID messageId, String receiver, Instant now);
+}
+```
+
+**JpaProcessedMessageRepository** iki kolonlu anahtar için `@EmbeddedId` ile işaretli bir **ProcessedMessageKey** sınıfı ve **ProcessedMessageEntity** entity'sini kullanıyor.
+
+Öncek **ProcessedMessageKey** sınıfı ile başlayalım.
+
+```java
+package com.lectures.business.design.sales.persistence;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Embeddable;
+import java.io.Serializable;
+import java.util.Objects;
+import java.util.UUID;
+
+@Embeddable
+public class ProcessedMessageKey implements Serializable {
+
+    @Column(name = "message_id", nullable = false)
+    private UUID messageId;
+
+    @Column(name = "receiver", nullable = false, length = 60)
+    private String receiver;
+
+    protected ProcessedMessageKey() {
+    }
+
+    ProcessedMessageKey(UUID messageId, String receiver) {
+        this.messageId = Objects.requireNonNull(messageId, "messageId must not be null");
+        this.receiver = Objects.requireNonNull(receiver, "receiver must not be null");
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return other instanceof ProcessedMessageKey key
+                && messageId.equals(key.messageId) && receiver.equals(key.receiver);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(messageId, receiver);
+    }
+}
+```
+
+ve **ProcessedMessageEntity** ile devam edelim.
+
+```java
+package com.lectures.business.design.sales.persistence;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.EmbeddedId;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Table;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+
+@Entity
+@Table(name = "processed_messages")
+public class ProcessedMessageEntity {
+
+    @EmbeddedId
+    private ProcessedMessageKey key;
+
+    @Column(name = "processed_at", nullable = false)
+    private OffsetDateTime processedAt;
+
+    protected ProcessedMessageEntity() {
+    }
+
+    ProcessedMessageEntity(ProcessedMessageKey key, Instant now) {
+        this.key = key;
+        this.processedAt = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
+    }
+}
+```
+
+Yeni iki sınıfı `persistence.xml` dosyasına eklemeyi unutmayalım. **JpaProcessedMessageRepository** sınıfı bu iki entity ile çalışıyor. Aşağıda içeriğini bulabilirsiniz.
+
+```java
+package com.lectures.business.design.sales.persistence;
+
+import jakarta.enterprise.context.Dependent;
+import jakarta.inject.Inject;
+import jakarta.persistence.EntityManager;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.UUID;
+
+@Dependent
+public final class JpaProcessedMessageRepository implements ProcessedMessageRepository {
+
+    private final EntityManager entityManager;
+
+    @Inject
+    public JpaProcessedMessageRepository(EntityManager entityManager) {
+        this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
+    }
+
+    @Override
+    public boolean isProcessed(UUID messageId, String receiver) {
+        return entityManager.find(ProcessedMessageEntity.class, new ProcessedMessageKey(messageId, receiver)) != null;
+    }
+
+    @Override
+    public void markProcessed(UUID messageId, String receiver, Instant now) {
+        entityManager.persist(new ProcessedMessageEntity(new ProcessedMessageKey(messageId, receiver), now));
+        entityManager.flush();
+    }
+}
+```
+
+Aynı alıcı aynı mesajı ikinci kez kaydetmeye çalışırsa birincil anahtar bunu reddedecektir. **ProcessedMessageRepositoryContract** sınıfındaki üç test **InMemory**, **H2** ve **PostgreSQL** üzerinde bu davranışı doğruluyacaktır.
+
+### Bir Kez Çalıştır
+
+Her gözlemcinin aynı kontrolü tekrar tekrar yazmaması için `application` paketine küçük bir yardımcı sınıf ekleyebiliriz.
+
+```java
+package com.lectures.business.design.sales.application;
+
+import com.lectures.business.design.sales.persistence.ProcessedMessageRepository;
+import com.lectures.business.design.shared.kernel.DomainEvent;
+import jakarta.enterprise.context.Dependent;
+import jakarta.inject.Inject;
+import java.time.Clock;
+import java.util.Objects;
+
+@Dependent
+public final class IdempotentReceiver {
+
+    private static final System.Logger LOG = System.getLogger(IdempotentReceiver.class.getName());
+
+    private final ProcessedMessageRepository processed;
+    private final Clock clock;
+
+    @Inject
+    public IdempotentReceiver(ProcessedMessageRepository processed, Clock clock) {
+        this.processed = Objects.requireNonNull(processed, "processed must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
+
+    public void once(DomainEvent event, String receiver, Runnable action) {
+        Objects.requireNonNull(event, "event must not be null");
+        Objects.requireNonNull(receiver, "receiver must not be null");
+        Objects.requireNonNull(action, "action must not be null");
+        if (processed.isProcessed(event.eventId(), receiver)) {
+            LOG.log(System.Logger.Level.INFO, "{0} already handled {1}, skipped", receiver, event.eventId());
+            return;
+        }
+        action.run();
+        processed.markProcessed(event.eventId(), receiver, clock.instant());
+    }
+}
+```
+
+**once** metodundaki sıralama önemlidir. Önce kontrol ediyor, sonra işi yapıyor, en son olarak da kaydediyor. Şu soruyu da düşünelim; Kaydetme operasyonunu işten önce yapsaydık ve iş başarısız olsaydı ne olurdu? **OutboxDelivery** hatayı yakalayıp mesajı başarısız olarak işaretliyor ve transaction'ı commit ediyor. İşten önce yapılmış kayıt da bu commit ile kalıcı olurdu. Bir sonraki denemede alıcı mesajı *işlenmiş* sanar ve bildirim hiç gönderilmezdi. Kaydı işten sonra yaptığımız için iş başarısız olursa kayıt hiç oluşmuyor ve mesaj bir sonraki denemede bu alıcı için tekrar çalışıyor.
+
+Gözlemciler artık işlerini **once** fonksiyonu üzerinden yapıyor. Buna göre **ShipmentNotificationHandler** sınıfını aşağıdaki gibi değiştirmeliyiz.
+
+```java
+package com.lectures.business.design.sales.application;
+
+import com.lectures.business.design.sales.domain.OrderShipped;
+import jakarta.enterprise.context.Dependent;
+import jakarta.enterprise.event.Observes;
+import jakarta.inject.Inject;
+import java.util.Objects;
+import java.util.function.Consumer;
+
+@Dependent
+public final class ShipmentNotificationHandler implements Consumer<OrderShipped> {
+
+    static final String RECEIVER = "shipment-notification";
+
+    private final CustomerNotifier notifier;
+    private final IdempotentReceiver receiver;
+
+    @Inject
+    public ShipmentNotificationHandler(CustomerNotifier notifier, IdempotentReceiver receiver) {
+        this.notifier = Objects.requireNonNull(notifier, "notifier must not be null");
+        this.receiver = Objects.requireNonNull(receiver, "receiver must not be null");
+    }
+
+    @Override
+    public void accept(@Observes OrderShipped event) {
+        receiver.once(event, RECEIVER, () -> notifier.notify(event.customerId().value(),
+                "Order " + event.orderId() + " shipped on " + event.shippedDate()
+                + " to " + event.destination().city()));
+    }
+}
+```
+
+**OrderActivityLog** de aynı şekilde `"order-activity-log"` adıyla **IdempotentReceiver** kullanarak güncellenmeli.
+
+Pek tabii bu kuralı da korumak yerinde olacaktır. Zira bir gün sisteme yeni bir gözlemci eklendiğinde bu adımı unutmak çok kolay olacaktır. **ArchitectureTest** sınıfına domain olaylarını gözlemleyen her sınıfın **IdempotentReceiver** kullanmasını isteyen bir kural ekleyerek bir garanti sağlayabiliriz.
+
+```java
+private static final DescribedPredicate<JavaClass> OBSERVE_DOMAIN_EVENTS = describe("observe domain events",
+        type -> type.getMethods().stream()
+                .flatMap(method -> method.getParameters().stream())
+                .anyMatch(parameter -> parameter.isAnnotatedWith(Observes.class)
+                        && parameter.getRawType().isAssignableTo(DomainEvent.class)));
+
+@ArchTest
+static final ArchRule domain_event_observers_are_idempotent = classes()
+        .that(OBSERVE_DOMAIN_EVENTS)
+        .should().dependOnClassesThat().haveSimpleName("IdempotentReceiver");
+```
+
+**OutboxDeliveryTest** sınıfına eklediğimiz `retryRepeatsOnlyTheFailedReceiver` testi ise bütün parçaları bir arada sınar. 
+
+```java
+@Test
+@DisplayName("a retried message does not repeat what already succeeded")
+void retryRepeatsOnlyTheFailedReceiver() {
+    IdempotentReceiver receiver = new IdempotentReceiver(new InMemoryProcessedMessageRepository(),
+            Clock.fixed(T0, ZoneOffset.UTC));
+    List<String> log = new ArrayList<>();
+    List<String> notifications = new ArrayList<>();
+    Consumer<DomainEvent> observers = event -> {
+        receiver.once(event, "order-activity-log", () -> log.add("confirmed"));
+        receiver.once(event, "shipment-notification", () -> {
+            if (observersFail) {
+                throw new IllegalStateException("notification service is unavailable");
+            }
+            notifications.add("notified");
+        });
+    };
+
+    observersFail = true;
+    new OutboxDelivery(outbox, observers, Clock.fixed(T0, ZoneOffset.UTC)).deliverNext();
+    observersFail = false;
+    new OutboxDelivery(outbox, observers, Clock.fixed(T0.plusSeconds(2), ZoneOffset.UTC)).deliverNext();
+
+    assertThat(log).containsExactly("confirmed");
+    assertThat(notifications).containsExactly("notified");
+    assertThat(outbox.pending(10)).isEmpty();
+}
+```
+
+Bu teste göre birden iki alıcısı olan bir mesaj ilk denemede yarıda kalır, ikinci denemede tamamlanır. Testin sonunda log alıcısı bir kez, bildirim alıcısı da bir kez çalışmış olmalıdır.
+
+### Payara Üzerinden Tekrar Testi
+
+Uygulamayı derleyip Payara'yı başlatalım. Log'da `sales schema at version 5` satırını göreceğiz. Göndericiyi denediğimiz senaryoyu tekrarlayalım. Sipariş oluşturup onaylayalım, bildirim servisini kapatıp siparişi kargolayalım, yaklaşık 20 saniye bekleyip servisi açalım.
+
+```powershell
+# src\week16-transactional-outbox klasöründe
+$base = "http://localhost:8080/sales/api/orders"
+$body = '{"customerId":"VINET","lines":[{"productId":11,"unitPrice":14.00,"quantity":1}]}'
+$id = ($body | curl.exe -s -X POST $base -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json).orderId
+curl.exe -s -X POST "$base/$id/confirm"
+New-Item payara\notifier-down -ItemType File
+curl.exe -s -X POST "$base/$id/ship"
+Start-Sleep -Seconds 20
+Remove-Item payara\notifier-down
+```
+
+![Idempotency test](./images/week_16_13.png)
+
+`... shipped` satırının artık bir kez yazılıyor olması gerekli. Sonraki denemelerde log alıcısı mesajı tanıyıp atlamalı, bildirim alıcısı ise servis geri gelene kadar denemeye devam etmeli. Hemen kayıt tablosuna da bakalım.
+
+```powershell
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "SELECT o.seq_no, o.event_type, o.attempts, o.published_at IS NOT NULL AS published, p.receiver FROM outbox o LEFT JOIN processed_messages p ON p.message_id = o.message_id WHERE o.aggregate_id = '$id' ORDER BY o.seq_no, p.receiver"
+```
+
+![attemtps table](./images/week_16_14.png)
+
+### Açıkta Kalan Bir Nokta Kaldı mı?
+
+Kurduğumuz bu yapı tekrarları büyük ölçüde engellemekte ama tamamen değil. Bildirim servisi mesajı başarıyla gönderdikten sonra, kaydın commit edilmesinden önce sunucu çökerse kayıt hiç oluşmaz. Mesaj bir sonraki denemede tekrar gönderilir. Veritabanımız ile e-posta sunucusu arasında ortak bir transaction yok ve bu durumu kendi tarafımızda tamamen engelleyemeyiz.
+
+Bu durumu ele almanın yolu dış servisin de idempotent olmasını garanti etmektir. Pek çok ödeme ve mesajlaşma servisi isteklerin başlık kısmında bir **idempotency key** kullanır ve aynı anahtarla gelen ikinci isteği yok sayar. Olay kimliği bu anahtar için en doğal aday. **CustomerNotifier** gerçek bir servise bağlandığında `eventId` değerini bu servise iletmek gerekecek.
+
 // DEVAM EDECEK
 
 <!-- nav:bottom:start -->
