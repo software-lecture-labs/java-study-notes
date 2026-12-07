@@ -59,6 +59,17 @@ public class OutboxEntity {
         return entity;
     }
 
+    void published(Instant now) {
+        publishedAt = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
+        lastError = null;
+    }
+
+    void failed(String error, Instant retryAt) {
+        attempts++;
+        lastError = error == null || error.length() <= 500 ? error : error.substring(0, 500);
+        nextAttemptAt = OffsetDateTime.ofInstant(retryAt, ZoneOffset.UTC);
+    }
+
     OutboxMessage toMessage() {
         return new OutboxMessage(messageId, eventType, OrderEventJson.fromJson(eventType, payload), attempts);
     }
