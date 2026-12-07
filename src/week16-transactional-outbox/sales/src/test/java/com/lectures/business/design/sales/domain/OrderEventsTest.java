@@ -35,10 +35,22 @@ class OrderEventsTest {
         order.confirm();
         order.ship(LocalDate.of(1996, 7, 16));
 
-        assertThat(order.pullEvents()).containsExactly(
+        assertThat(order.pullEvents())
+                .usingRecursiveFieldByFieldElementComparatorIgnoringFields("eventId")
+                .containsExactly(
                 new OrderConfirmed(OrderId.of(10248), CustomerId.of("VINET"), Money.tl("140.00")),
                 new OrderShipped(OrderId.of(10248), CustomerId.of("VINET"),
                         LocalDate.of(1996, 7, 16), order.shippingAddress().orElseThrow()));
+    }
+
+    @Test
+    @DisplayName("every event carries an identity of its own")
+    void eventsHaveTheirOwnIds() {
+        Order order = draft();
+        order.confirm();
+        order.ship(LocalDate.of(1996, 7, 16));
+
+        assertThat(order.pullEvents()).extracting(OrderEvent::eventId).doesNotContainNull().doesNotHaveDuplicates();
     }
 
     @Test
@@ -51,6 +63,7 @@ class OrderEventsTest {
 
         assertThat(order.pullEvents())
                 .singleElement()
+                .usingRecursiveComparison().ignoringFields("eventId")
                 .isEqualTo(new OrderCancelled(OrderId.of(10248), CustomerId.of("VINET"), OrderStatus.CONFIRMED));
     }
 
