@@ -54,14 +54,15 @@ abstract class OutboxRepositoryContract {
     }
 
     @Test
-    @DisplayName("every message gets its own id")
-    void messagesHaveDistinctIds() {
-        OrderConfirmed confirmed = new OrderConfirmed(OrderId.of(10248), CustomerId.of("VINET"), Money.tl("14.00"));
+    @DisplayName("a message is identified by the id of its event")
+    void messageIdIsTheEventId() {
+        OrderConfirmed first = confirmed(10248);
+        OrderConfirmed second = confirmed(10248);
 
-        outbox.append(List.of(confirmed));
-        outbox.append(List.of(confirmed));
+        outbox.append(List.of(first, second));
 
-        assertThat(outbox.pending(10)).extracting(OutboxMessage::messageId).doesNotHaveDuplicates().hasSize(2);
+        assertThat(outbox.pending(10)).extracting(OutboxMessage::messageId)
+                .containsExactly(first.eventId(), second.eventId());
     }
 
     @Test

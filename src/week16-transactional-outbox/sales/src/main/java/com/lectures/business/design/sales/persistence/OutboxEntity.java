@@ -50,7 +50,7 @@ public class OutboxEntity {
 
     static OutboxEntity pending(OrderEvent event, Instant now) {
         OutboxEntity entity = new OutboxEntity();
-        entity.messageId = UUID.randomUUID();
+        entity.messageId = event.eventId();
         entity.aggregateId = String.valueOf(event.orderId().value());
         entity.eventType = OrderEventJson.typeOf(event);
         entity.payload = OrderEventJson.toJson(event);
@@ -71,6 +71,7 @@ public class OutboxEntity {
     }
 
     OutboxMessage toMessage() {
-        return new OutboxMessage(messageId, eventType, OrderEventJson.fromJson(eventType, payload), attempts);
+        return new OutboxMessage(messageId, eventType,
+                OrderEventJson.fromJson(messageId, eventType, payload), attempts);
     }
 }

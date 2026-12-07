@@ -11,6 +11,8 @@
         <class>com.lectures.business.design.sales.persistence.OrderEntity</class>
         <class>com.lectures.business.design.sales.persistence.OrderLineColumns</class>
         <class>com.lectures.business.design.sales.persistence.OutboxEntity</class>
+        <class>com.lectures.business.design.sales.persistence.ProcessedMessageEntity</class>
+        <class>com.lectures.business.design.sales.persistence.ProcessedMessageKey</class>
         <exclude-unlisted-classes>true</exclude-unlisted-classes>
         <shared-cache-mode>NONE</shared-cache-mode>
         <properties>

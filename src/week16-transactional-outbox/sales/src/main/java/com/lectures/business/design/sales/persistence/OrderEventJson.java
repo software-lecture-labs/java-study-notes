@@ -16,6 +16,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.Currency;
 import java.util.Objects;
+import java.util.UUID;
 
 public final class OrderEventJson {
 
@@ -28,14 +29,14 @@ public final class OrderEventJson {
     private OrderEventJson() {
     }
 
-    public record Confirmed(int orderId, String customerId, BigDecimal total, String currency) {
+    public record Confirmed(String eventId, int orderId, String customerId, BigDecimal total, String currency) {
     }
 
-    public record Shipped(int orderId, String customerId, LocalDate shippedDate,
+    public record Shipped(String eventId, int orderId, String customerId, LocalDate shippedDate,
             String street, String city, String postalCode, String country) {
     }
 
-    public record Cancelled(int orderId, String customerId, String previousStatus) {
+    public record Cancelled(String eventId, int orderId, String customerId, String previousStatus) {
     }
 
     static OrderEvent orderEvent(DomainEvent event) {
@@ -56,33 +57,34 @@ public final class OrderEventJson {
 
     static String toJson(OrderEvent event) {
         Object payload = switch (event) {
-            case OrderConfirmed e -> new Confirmed(e.orderId().value(), e.customerId().value(),
-                    e.total().amount(), e.total().currency().getCurrencyCode());
-            case OrderShipped e -> new Shipped(e.orderId().value(), e.customerId().value(), e.shippedDate(),
-                    e.destination().street(), e.destination().city(), e.destination().postalCode(),
-                    e.destination().country());
-            case OrderCancelled e -> new Cancelled(e.orderId().value(), e.customerId().value(),
-                    e.previousStatus().name());
+            case OrderConfirmed e -> new Confirmed(e.eventId().toString(), e.orderId().value(),
+                    e.customerId().value(), e.total().amount(), e.total().currency().getCurrencyCode());
+            case OrderShipped e -> new Shipped(e.eventId().toString(), e.orderId().value(),
+                    e.customerId().value(), e.shippedDate(), e.destination().street(), e.destination().city(),
+                    e.destination().postalCode(), e.destination().country());
+            case OrderCancelled e -> new Cancelled(e.eventId().toString(), e.orderId().value(),
+                    e.customerId().value(), e.previousStatus().name());
         };
         return JSONB.toJson(payload);
     }
 
-    static OrderEvent fromJson(String eventType, String json) {
+    static OrderEvent fromJson(UUID eventId, String eventType, String json) {
+        Objects.requireNonNull(eventId, "eventId must not be null");
         Objects.requireNonNull(json, "json must not be null");
         return switch (eventType) {
             case ORDER_CONFIRMED -> {
                 Confirmed p = JSONB.fromJson(json, Confirmed.class);
-                yield new OrderConfirmed(OrderId.of(p.orderId()), CustomerId.of(p.customerId()),
+                yield new OrderConfirmed(eventId, OrderId.of(p.orderId()), CustomerId.of(p.customerId()),
                         new Money(p.total(), Currency.getInstance(p.currency())));
             }
             case ORDER_SHIPPED -> {
                 Shipped p = JSONB.fromJson(json, Shipped.class);
-                yield new OrderShipped(OrderId.of(p.orderId()), CustomerId.of(p.customerId()), p.shippedDate(),
-                        new Address(p.street(), p.city(), p.postalCode(), p.country()));
+                yield new OrderShipped(eventId, OrderId.of(p.orderId()), CustomerId.of(p.customerId()),
+                        p.shippedDate(), new Address(p.street(), p.city(), p.postalCode(), p.country()));
             }
             case ORDER_CANCELLED -> {
                 Cancelled p = JSONB.fromJson(json, Cancelled.class);
-                yield new OrderCancelled(OrderId.of(p.orderId()), CustomerId.of(p.customerId()),
+                yield new OrderCancelled(eventId, OrderId.of(p.orderId()), CustomerId.of(p.customerId()),
                         OrderStatus.valueOf(p.previousStatus()));
             }
             case null, default -> throw new IllegalArgumentException("unknown event type " + eventType);

@@ -15,7 +15,7 @@ public final class InMemoryOutboxRepository implements OutboxRepository {
 
     private static final class Entry {
 
-        private final UUID messageId = UUID.randomUUID();
+        private final UUID messageId;
         private final String aggregateId;
         private final String eventType;
         private final String payload;
@@ -24,13 +24,15 @@ public final class InMemoryOutboxRepository implements OutboxRepository {
         private Instant publishedAt;
 
         private Entry(OrderEvent event) {
+            messageId = event.eventId();
             aggregateId = String.valueOf(event.orderId().value());
             eventType = OrderEventJson.typeOf(event);
             payload = OrderEventJson.toJson(event);
         }
 
         private OutboxMessage toMessage() {
-            return new OutboxMessage(messageId, eventType, OrderEventJson.fromJson(eventType, payload), attempts);
+            return new OutboxMessage(messageId, eventType,
+                    OrderEventJson.fromJson(messageId, eventType, payload), attempts);
         }
     }
 
