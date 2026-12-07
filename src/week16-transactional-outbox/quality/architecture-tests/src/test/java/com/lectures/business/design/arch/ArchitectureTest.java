@@ -49,6 +49,12 @@ class ArchitectureTest {
 
     private static final DescribedPredicate<JavaClass> RECORDS = describe("records", JavaClass::isRecord);
 
+    private static final DescribedPredicate<JavaClass> OBSERVE_DOMAIN_EVENTS = describe("observe domain events",
+            type -> type.getMethods().stream()
+                    .flatMap(method -> method.getParameters().stream())
+                    .anyMatch(parameter -> parameter.isAnnotatedWith(Observes.class)
+                            && parameter.getRawType().isAssignableTo(DomainEvent.class)));
+
     // ADR-0003 permission matrix
     @ArchTest
     static final ArchRule domain_does_not_see_other_layers = noClasses()
@@ -235,6 +241,11 @@ class ArchitectureTest {
     static final ArchRule only_outbox_delivery_fires_domain_events = noClasses()
             .that().doNotHaveSimpleName("OutboxDelivery")
             .should().dependOnClassesThat().belongToAnyOf(Event.class);
+
+    @ArchTest
+    static final ArchRule domain_event_observers_are_idempotent = classes()
+            .that(OBSERVE_DOMAIN_EVENTS)
+            .should().dependOnClassesThat().haveSimpleName("IdempotentReceiver");
 
     private static ArchCondition<JavaMethod> observeDomainEventsOnlyDuring(TransactionPhase phase) {
         return new ArchCondition<>("observe domain events only during " + phase) {

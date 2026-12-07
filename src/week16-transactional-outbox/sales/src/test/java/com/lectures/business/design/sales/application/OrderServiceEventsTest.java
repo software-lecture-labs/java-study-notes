@@ -13,6 +13,7 @@ import com.lectures.business.design.sales.domain.SequentialOrderIdGenerator;
 import com.lectures.business.design.sales.persistence.CustomerRepository;
 import com.lectures.business.design.sales.persistence.InMemoryCustomerRepository;
 import com.lectures.business.design.sales.persistence.InMemoryOrderRepository;
+import com.lectures.business.design.sales.persistence.InMemoryProcessedMessageRepository;
 import com.lectures.business.design.sales.persistence.OrderRepository;
 import com.lectures.business.design.shared.kernel.Address;
 import com.lectures.business.design.shared.kernel.DomainEvent;
@@ -44,7 +45,8 @@ class OrderServiceEventsTest {
         publisher = new InProcessEventPublisher()
                 .subscribe(DomainEvent.class, published::add)
                 .subscribe(OrderShipped.class, new ShipmentNotificationHandler(
-                        (customerId, message) -> mailGateway.notify(customerId, message)));
+                        (customerId, message) -> mailGateway.notify(customerId, message),
+                        new IdempotentReceiver(new InMemoryProcessedMessageRepository(), clock)));
 
         service = new OrderService(orders, customers,
                 new OrderFactory(new SequentialOrderIdGenerator(10248), clock),
