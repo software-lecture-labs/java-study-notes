@@ -634,6 +634,569 @@ docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "SELECT
 
 Bizim denememizde 60 isteğin 31 tanesi `HTTP 200 Ok`, 29'u ise `HTTP 409` döndü ve outbox tablosuna tam 31 satır eklendi. Başarılı her istek için bir event oluştuğunu söyleyebiliriz. Diğer yandan geri alınan istekler için bir event oluşmadığını das gözlemleyebiliyoruz.
 
+## Gönderici *(Publisher)*: Olayları Outbox Üzerinden Teslim Etmek
+
+Sistemin transaction bazlı event'leri artık güvende ama onları yakalayıp değerlendirme bir mekanizma yok. Bu adımda outbox'ı dinleyerek düzenli aralıklarla kontrol eden ve bekleyen mesajları gözlemcilere *(observer)* teslim eden enstrümanı yazacağız. Bu enstrümanın üç sorumluluğu var.
+
+1. Sıradaki mesajı almak ve başka bir göndericinin aynı mesajı aynı anda almasını engellemek.
+2. Mesajı teslim etmek ve teslim edildi olarak işaretlemek.
+3. Teslimat başarısız olursa mesajı kaybetmemek, bunu bir deneme olarak saymak ve bir süre bekleyip tekrar denemek.
+
+### Repository'ye Yeni Sorumluluklar
+
+Şimdi **OutboxRepository** sözleşmesine üç yeni metot daha ekleyelim.
+
+```java
+Optional<OutboxMessage> claimNext(Instant now);
+
+void markPublished(UUID messageId, Instant now);
+
+void markFailed(UUID messageId, String error, Instant nextAttemptAt);
+```
+
+**OutboxEntity** sınıfına da bu iki durumu işleyen metotları dahil edelim. *(Son hata mesajı kolona sığması için 500 karakterde kesiliyor)*
+
+```java
+void published(Instant now) {
+    publishedAt = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
+    lastError = null;
+}
+
+void failed(String error, Instant retryAt) {
+    attempts++;
+    lastError = error == null || error.length() <= 500 ? error : error.substring(0, 500);
+    nextAttemptAt = OffsetDateTime.ofInstant(retryAt, ZoneOffset.UTC);
+}
+```
+
+**JpaOutboxRepository** sınıfındaki **claimNext** metodu bu adımın belki de en önemli parçası. Bu metodun işleyeceği sorguyu native SQL formunda yazalım. *(JPQL ile değil)*
+
+```java
+private static final String CLAIM_NEXT = """
+        SELECT * FROM outbox o
+        WHERE o.published_at IS NULL
+          AND o.next_attempt_at <= ?1
+          AND NOT EXISTS (SELECT 1 FROM outbox earlier
+                          WHERE earlier.aggregate_id = o.aggregate_id
+                            AND earlier.published_at IS NULL
+                            AND earlier.seq_no < o.seq_no)
+        ORDER BY o.seq_no
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+        """;
+
+@Override
+public Optional<OutboxMessage> claimNext(Instant now) {
+    List<?> rows = entityManager.createNativeQuery(CLAIM_NEXT, OutboxEntity.class)
+            .setParameter(1, OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
+            .getResultList();
+    return rows.stream().findFirst().map(OutboxEntity.class::cast).map(OutboxEntity::toMessage);
+}
+```
+
+Tabii SQL sorgusunda yapılan önemli işler var. Özellikle where koşulundaki kriterlerde mesajların seçilme mantığı gizli.
+
+| | **Ne yapar?** |
+| --- | --- |
+| `published_at IS NULL` | Sadece teslim edilmemiş mesajları al. |
+| `next_attempt_at <= ?1` | Bekleme süresi dolmuş mesajları al. Az önce başarısız olan bir mesaj hemen tekrar seçilmez. |
+| `NOT EXISTS (...)` | Aynı siparişin daha eski ve henüz teslim edilmemiş bir mesajı varsa bu mesaj sırasını bekle. Bir siparişin **OrderConfirmed** olayı teslim edilemiyorsa **OrderShipped** olayı onu geçemez. Farklı siparişlerin mesajları ise birbirini beklemez. |
+| `ORDER BY o.seq_no LIMIT 1` | En eski uygun mesajı al. |
+| `FOR UPDATE` | Seçilen satırı transaction bitene kadar herhangi bir değişikliğe karşı kilitle. |
+| `SKIP LOCKED` | Başka bir transaction'ın kilitlediği satırları beklemeden atla *(Uygulamanın iki örneği aynı anda çalışsa bile ikisi aynı mesajı almaz ve biri diğerini beklemez)* |
+
+> Soru: Neden JPQL yerine native SQL kullanıyoruz?
+
+**markPublished** ve **markFailed** metotları mesajı **find** ile bulup entity metotlarını çağırıyor. Mesaj aynı transaction içinde **claimNext** ile okunduğu için zaten persistence context'te duruyor. Değişiklikler commit sırasında JPA'nın değişiklik takibi ile yazılıyor.
+
+### Teslimat: Mesaj Başına Bir Transaction
+
+`application` paketine **OutboxDelivery** sınıfını ekleyerek yolculuğumuza devam edelim.
+
+```java
+package com.lectures.business.design.sales.application;
+
+import com.lectures.business.design.sales.persistence.OutboxMessage;
+import com.lectures.business.design.sales.persistence.OutboxRepository;
+import com.lectures.business.design.shared.kernel.DomainEvent;
+import jakarta.enterprise.context.Dependent;
+import jakarta.enterprise.event.Event;
+import jakarta.inject.Inject;
+import jakarta.transaction.Transactional;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Consumer;
+
+@Dependent
+public class OutboxDelivery {
+
+    private static final System.Logger LOG = System.getLogger(OutboxDelivery.class.getName());
+
+    static final Duration FIRST_RETRY = Duration.ofSeconds(2);
+    static final Duration LONGEST_WAIT = Duration.ofMinutes(5);
+
+    private final OutboxRepository outbox;
+    private final Consumer<DomainEvent> observers;
+    private final Clock clock;
+
+    @Inject
+    public OutboxDelivery(OutboxRepository outbox, Event<DomainEvent> events, Clock clock) {
+        this(outbox, Objects.requireNonNull(events, "events must not be null")::fire, clock);
+    }
+
+    OutboxDelivery(OutboxRepository outbox, Consumer<DomainEvent> observers, Clock clock) {
+        this.outbox = Objects.requireNonNull(outbox, "outbox must not be null");
+        this.observers = Objects.requireNonNull(observers, "observers must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
+
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public boolean deliverNext() {
+        Instant now = clock.instant();
+        Optional<OutboxMessage> claimed = outbox.claimNext(now);
+        if (claimed.isEmpty()) {
+            return false;
+        }
+        OutboxMessage message = claimed.get();
+        try {
+            observers.accept(message.event());
+            outbox.markPublished(message.messageId(), now);
+        } catch (RuntimeException e) {
+            int attempt = message.attempts() + 1;
+            Instant retryAt = now.plus(waitAfter(attempt));
+            outbox.markFailed(message.messageId(), e.getClass().getSimpleName() + ": " + e.getMessage(), retryAt);
+            LOG.log(System.Logger.Level.WARNING, "{0} {1} failed on attempt {2}, next try at {3}: {4}",
+                    message.eventType(), message.messageId(), attempt, retryAt, e.getMessage());
+        }
+        return true;
+    }
+
+    static Duration waitAfter(int attempt) {
+        if (attempt < 1) {
+            throw new IllegalArgumentException("attempt must be at least 1");
+        }
+        Duration wait = FIRST_RETRY.multipliedBy(1L << Math.min(attempt - 1, 20));
+        return wait.compareTo(LONGEST_WAIT) > 0 ? LONGEST_WAIT : wait;
+    }
+}
+```
+
+Bu sınıfla ilgili önemli noktaları aşağıdaki gibi özetleyebiliriz.
+
+- **deliverNext** metodu her çağrıda yeni bir transaction açar *(`REQUIRES_NEW`)*. Mesajı kilitleme, gözlemcileri çalıştırma ve sonucu işaretleme aynı transaction içerisinde gerçekleşir. Bir mesajın başarısız olması diğer mesajları etkilemez.
+- Gözlemciler CDI'ın **Event** nesnesi ile çağırılırlar. Senkron çalıştıkları için bir gözlemcinin fırlattığı exception doğrudan **fire** çağrısından çıkar. Bu exception'ı yakalayıp mesajı başarısız olarak işaretleyerek transaction'ı commit ediyoruz. Böylece deneme sayısı ve hata mesajı kalıcı oluyor.
+- Bekleme süresi her başarısız denemede ikiye katlanıyor *(2, 4, 8, 16 saniye...)* ve toplamda 5 dakikada ile sınırlı olarak sabitleniyor. Bu yönteme **üstel geri çekilme** *(exponential backoff)* deniyor. Kapalı bir servisi saniyede bir rahatsız etmek yerine ona toparlanması için zaman tanıdığımızı düşünebiliriz.
+- Sınıfın iki yapıcı metodu *(constructor)* var. CDI tarafı `@Inject` ile işaretli olanı kullanıyor. Paket seviyesindeki ikincisi ise gözlemcileri bir **Consumer** olarak alır. Birim testler CDI olmadan bu yapıcıyı kullanıyor.
+- Sınıf `@Dependent` anotasyonu ile işaretli ve `final` değil. `@Transactional` interceptor'ı sınıfın bir alt sınıfını oluşturarak çalışıyor.
+
+> Gözlemcilerden biri transaction'ı geri alınmak üzere işaretlerse *(rollback-only)*, örneğin bir JPA hatası nedeniyle, commit başarısız olur ve deneme sayısı da kaydedilmez. Mesaj kilidi bırakılır ve bir sonraki turda tekrar alınır. Bu durumda bekleme süresi uygulanmaz. Gözlemciler şu an veritabanına yazmadığı için bu duruma düşmüyoruz.
+
+### Zamanlayıcı: Jakarta Concurrency 3.1
+
+Bu çalışmada olayların teslimatı için basit bir zamanlayıcı kullanacağız. Bu amaçla kullanacağımız sınıf **OutboxDispatcher**.
+
+```java
+package com.lectures.business.design.sales.application;
+
+import jakarta.enterprise.concurrent.Asynchronous;
+import jakarta.enterprise.concurrent.Schedule;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import java.util.Objects;
+
+@ApplicationScoped
+public class OutboxDispatcher {
+
+    private static final System.Logger LOG = System.getLogger(OutboxDispatcher.class.getName());
+
+    static final int BATCH_SIZE = 100;
+
+    private final OutboxDelivery delivery;
+
+    protected OutboxDispatcher() {
+        this.delivery = null;
+    }
+
+    @Inject
+    public OutboxDispatcher(OutboxDelivery delivery) {
+        this.delivery = Objects.requireNonNull(delivery, "delivery must not be null");
+    }
+
+    @Asynchronous(runAt = @Schedule(cron = "*/5 * * * * *"))
+    public void dispatchOnSchedule() {
+        try {
+            int handled = dispatchPending();
+            if (handled > 0) {
+                LOG.log(System.Logger.Level.INFO, "outbox: {0} message(s) handled", handled);
+            }
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "outbox round stopped, will try again on the next round", e);
+        }
+    }
+
+    public int dispatchPending() {
+        int handled = 0;
+        while (handled < BATCH_SIZE && delivery.deliverNext()) {
+            handled++;
+        }
+        return handled;
+    }
+}
+```
+
+`@Asynchronous` anotasyonu ile işaretlenmiş dispatchOnSchedule metoduna dikkat edelim. `@Schedule(cron = "*/5 * * * * *")` tanımı metodu her 5 saniyede bir çalıştırma talimatını tanımlıyor. Buradaki cron ifadesi saniye alanıyla başlıyor *(saniye, dakika, saat, gün, ay, haftanın günü)*. Metot sıradan bir CDI bean'inde duruyor ve container'ın varsayılan **ManagedScheduledExecutorService** kaynağında çalışıyor.
+
+Zamanlanmış bir asenkron metodun devreye girmesi için başlangıçta bir kez çağrılması gerekiyor. Metot çağrıldığı anda zamanlamayıcı başlıyor ve uygulama durana kadar devam ediyor. Bu çağrıyı açılışta, migration'lardan sonra **SalesStartup** sınıfında aşağıdaki gibi yapabiliriz.
+
+```java
+outboxDispatcher.dispatchOnSchedule();
+LOG.log(System.Logger.Level.INFO, "outbox dispatcher scheduled");
+```
+
+**OutboxDispatcher** sınıfını constructor parametresi olarak **SalesStartup** sınıfına enjekte etmemiz gerektiğini de hatırlatalım. Çağrı CDI proxy'si üzerinden yapıldığı için `@Asynchronous` interceptor'ı devreye giriyor ve metot hemen geri dönüyor. *(Peki aynı metodu sınıfın içinden `this.dispatchOnSchedule()` şeklinde çağırsaydık ne olurdu? Bunu araştırın)*
+
+**dispatchOnSchedule** metodundaki **catch** bloğu da bilinçli olarak eklediklerimiz arasında. Zamanlanmış bir metottan exception sızarsa zamanlamanın devam edip etmeyeceğine güvenmek istemeyiz. Sonuçta, bir turun başarısız olması bir sonraki turu engellememeli. Tur başına en fazla 100 mesaj işlenmesi için bir planlamamız mevcut. Kalanlar bir sonraki tura kalıyor ve bu sayede tek bir turun çok uzun sürmemesi garanti edilmeye çalışıyor. Elbette bu değer kesin bir sınır değil, ihtiyaca göre değiştirilebilir.
+
+### Gözlemciler Artık Transaction İçinde
+
+**OrderActivityLog** ve **ShipmentNotificationHandler** sınıflarındaki `@Observes(during = TransactionPhase.AFTER_SUCCESS)` ifadelerini daha sade `@Observes` anotasyonu ile değiştirebiliriz. Daha önceki bölümlerde gözlemcilerin commit'i beklemesini istiyorduk, çünkü olay kullanım senaryosunun transaction'ında yayınlanıyordu. Artık olayı teslimatın transaction'ı yayınlıyor. Gözlemcinin hatası bu transaction'ın içinde yakalanmalı ki mesaj başarısız olarak işaretlenebilsin. `AFTER_SUCCESS` gözlemcisi commit'ten sonra çalışacağı için hatası sessizce kaybolur ve mesaj teslim edildi sayılırdı. Bu bölümün başında yaşadığımız sorunun aynısı diyebiliriz ancak deneyip görmekte yarar var.
+
+Yapılan bu stratejik hamleler [ADR-0010](./docs/adr/ADR-0010.md)'un 5. maddesini değiştirmemize neden olacak. Bu yüzden **ArchitectureTest** sınıfındaki `domain_event_observers_wait_for_commit` kuralını kaldırıp yerine iki kural ekleyelim. Özel koşulu da aşamayı parametre alacak şekilde değiştirelim.
+
+```java
+@ArchTest
+static final ArchRule domain_event_observers_run_inside_delivery = methods()
+        .that().areDeclaredInClassesThat().resideInAPackage("..sales..")
+        .should(observeDomainEventsOnlyDuring(TransactionPhase.IN_PROGRESS));
+
+@ArchTest
+static final ArchRule only_outbox_delivery_fires_domain_events = noClasses()
+        .that().doNotHaveSimpleName("OutboxDelivery")
+        .should().dependOnClassesThat().belongToAnyOf(Event.class);
+
+private static ArchCondition<JavaMethod> observeDomainEventsOnlyDuring(TransactionPhase phase) {
+    return new ArchCondition<>("observe domain events only during " + phase) {
+        @Override
+        public void check(JavaMethod method, ConditionEvents events) {
+            for (JavaParameter parameter : method.getParameters()) {
+                parameter.tryGetAnnotationOfType(Observes.class)
+                        .filter(observes -> parameter.getRawType().isAssignableTo(DomainEvent.class))
+                        .filter(observes -> observes.during() != phase)
+                        .ifPresent(observes -> events.add(SimpleConditionEvent.violated(method,
+                        method.getFullName() + " observes " + parameter.getRawType().getSimpleName()
+                        + " during " + observes.during())));
+            }
+        }
+    };
+}
+```
+
+İkinci kural önemli. Bir sınıf **Event** nesnesini enjekte edip olayları doğrudan CDI'a yayınlarsa outbox tamamen devre dışı kalabilir ve kod yine de çalışır. Bunu ikinci kural ile yakalamaya çalışıyoruz.
+
+### Testler ve H2'nin Sürprizi
+
+Sözleşme testlerine üç test ekledik. **claimNext** en eski uygun mesajı veriyor, başarısız bir mesaj bekleme süresi dolana kadar seçilmiyor ve aynı siparişin daha yeni bir mesajı eskisini geçemiyor. Testlerin zamanı kontrol edebilmesi için **JpaOutboxRepository** artık sabit bir saatle *(`Clock.fixed(T0, ZoneOffset.UTC)`)* oluşturuluyor. **OutboxDeliveryTest** ise teslimatı, hata sonrası beklemeyi ve bekleme sürelerinin hesabını in-memory outbox ile doğruluyor.
+
+Eklenen üç test **OutboxRepositoryContract** sınıfında duruyor. Bu yüzden **InMemory**, **H2** ve **PostgreSQL** implementasyonlarının üçü de bu testlerden geçmek zorunda. Testlerde kullanılan `T0` sabiti sınıfın başında `Instant.parse("2026-12-07T09:00:00Z")` olarak tanımlı. **confirmed**, **cancelled** ve **orderOf** ise testleri kısaltan küçük yardımcı metotlar.
+
+```java
+@Test
+@DisplayName("claimNext hands out the oldest due message and nothing when the outbox is drained")
+void claimOldest() {
+    outbox.append(List.of(confirmed(10248), confirmed(10249)));
+
+    assertThat(outbox.claimNext(T0)).map(OutboxRepositoryContract::orderOf).contains(10248);
+
+    outbox.markPublished(outbox.claimNext(T0).orElseThrow().messageId(), T0);
+    assertThat(outbox.claimNext(T0)).map(OutboxRepositoryContract::orderOf).contains(10249);
+    outbox.markPublished(outbox.claimNext(T0).orElseThrow().messageId(), T0);
+
+    assertThat(outbox.claimNext(T0)).isEmpty();
+    assertThat(outbox.pending(10)).isEmpty();
+}
+
+@Test
+@DisplayName("a failed message waits until its next attempt and counts the attempt")
+void failedMessageWaits() {
+    outbox.append(List.of(confirmed(10248)));
+    UUID id = outbox.claimNext(T0).orElseThrow().messageId();
+
+    outbox.markFailed(id, "IllegalStateException: notification service is unavailable", T0.plusSeconds(2));
+
+    assertThat(outbox.claimNext(T0.plusSeconds(1))).isEmpty();
+    assertThat(outbox.claimNext(T0.plusSeconds(2)))
+            .hasValueSatisfying(message -> assertThat(message.attempts()).isEqualTo(1));
+}
+
+@Test
+@DisplayName("a later event of the same order waits behind an earlier one, other orders do not")
+void orderIsKeptPerAggregate() {
+    outbox.append(List.of(confirmed(10248)));
+    outbox.append(List.of(cancelled(10248)));
+    outbox.append(List.of(confirmed(10249)));
+    UUID first = outbox.claimNext(T0).orElseThrow().messageId();
+    outbox.markFailed(first, "down", T0.plusSeconds(60));
+
+    assertThat(outbox.claimNext(T0)).map(OutboxRepositoryContract::orderOf).contains(10249);
+}
+
+protected static OrderConfirmed confirmed(int orderId) {
+    return new OrderConfirmed(OrderId.of(orderId), CustomerId.of("VINET"), Money.tl("14.00"));
+}
+
+protected static OrderCancelled cancelled(int orderId) {
+    return new OrderCancelled(OrderId.of(orderId), CustomerId.of("VINET"), OrderStatus.CONFIRMED);
+}
+
+protected static int orderOf(OutboxMessage message) {
+    return ((OrderEvent) message.event()).orderId().value();
+}
+```
+
+Buradaki testleri özetleyecek olursak:
+
+| **Test** | **Neyi doğrular?** |
+| --- | --- |
+| **claimOldest** | **claimNext** en eski mesajı veriyor. Teslim edildi olarak işaretlenen mesaj bir daha verilmiyor. Outbox boşalınca **claimNext** boş bir **Optional** dönüyor. |
+| **failedMessageWaits** | Başarısız olarak işaretlenen bir mesaj, bekleme süresi dolmadan *(`T0 + 1 saniye`)* verilmiyor. Süre dolunca *(`T0 + 2 saniye`)* tekrar veriliyor ve deneme sayısı `1` oluyor. |
+| **orderIsKeptPerAggregate** | 10248'in ilk mesajı başarısız oldu ve 60 saniye bekleyecek. 10248'in ikinci mesajı *(iptal)* onu geçemiyor. 10249'un mesajı ise beklemiyor ve sıradaki mesaj olarak veriliyor. |
+
+Testler zamanı **claimNext** ve **markFailed** metotlarına parametre olarak veriyor. Hiçbir test `Thread.sleep` ile gerçekten beklemiyor ve sonuç makinenin hızına bağlı değil.
+
+#### İki Gönderici Aynı Anda Çalışırsa Ne Olur?
+
+Buraya kadarki testler tek bir göndericiyi sınamak üzerineydi. **claimNext** sorgusundaki `FOR UPDATE SKIP LOCKED` ifadesi ise başka bir durum için konuldu. Uygulamanın birden fazla örneği *(örneğin iki Payara)* aynı outbox tablosunu aynı anda okursa ne olacak? Burada başlıca iki beklentiden söz etmek mümkün;
+
+- İki gönderici aynı mesajı almamalı. Aksi halde aynı bildirim iki kez gönderilecektir.
+- Gönderici kilitli bir mesaj gördüğünde beklememeli, onu atlayıp sıradaki uygun mesaja geçmeli. Aksi halde göndericiler sırayla çalışır ve ikinci örneğin bir faydası olmaz.
+
+Bunu sınamak için iki transaction'ın aynı anda açık olması gerekiyor. İşte bu amaçla **PostgresOutboxRepositoryTest** sınıfına aşağıdaki testi ekleyelim.
+
+```java
+@Test
+@DisplayName("two dispatchers never hold the same message, nor two messages of the same order")
+void claimsSkipLockedRows() {
+    DataSource database = emptyDatabase();
+    JpaUnit first = JpaUnit.on(database);
+    JpaUnit second = JpaUnit.on(database);
+    first.transactional(OutboxRepository.class, new JpaOutboxRepository(first.entityManager(), CLOCK))
+            .append(List.of(confirmed(10248), cancelled(10248), confirmed(10249)));
+
+    EntityManager one = first.entityManager();
+    EntityManager two = second.entityManager();
+    one.getTransaction().begin();
+    two.getTransaction().begin();
+    try {
+        Optional<OutboxMessage> claimedByOne = new JpaOutboxRepository(one, CLOCK).claimNext(T0);
+        Optional<OutboxMessage> claimedByTwo = new JpaOutboxRepository(two, CLOCK).claimNext(T0);
+
+        assertThat(claimedByOne).map(OutboxRepositoryContract::orderOf).contains(10248);
+        assertThat(claimedByTwo).map(OutboxRepositoryContract::orderOf).contains(10249);
+    } finally {
+        one.getTransaction().rollback();
+        two.getTransaction().rollback();
+    }
+}
+```
+
+İki **JpaUnit** aynı veritabanına bağlanan iki ayrı **EntityManager** demek. Uygulamanın iki örneğini bu şekilde taklit ediyoruz. Outbox tablosunda 10248 numaralı siparişin iki mesajı ve 10249 numaralı siparişin bir mesajı var. İki transaction da **try** bloğu boyunca açık kalıyor.
+
+| **Transaction** | **Alması gereken** | **Neden?** |
+| --- | --- | --- |
+| 1nci transaction | 10248'in ilk mesajı | En eski uygun mesaj. Artık bu transaction'ın kilidi altında. |
+| 2nci transaction | 10249'un mesajı | 10248'in ilk mesajı kilitli olduğu için atlanıyor. 10248'in ikinci mesajı, aynı siparişin daha eski bir mesajı henüz teslim edilmediği için sırasını bekliyor. |
+
+**finally** bloğu iki transaction'ı da geri alıyor ve kilitleri bırakıyor.
+
+#### Neden Sadece PostgreSQL'de?
+
+Aynı testi H2 ile çalışan **JpaOutboxRepositoryTest** sınıfında da deneyelim ama öncesinde dosyanın bir yedeğini alalım.Denemeden sonra dosyayı bu yedekle eski haline döndüreceğiz.
+
+```powershell
+cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+$test = "sales\src\test\java\com\lectures\business\design\sales\persistence\JpaOutboxRepositoryTest.java"
+Copy-Item $test "$env:TEMP\JpaOutboxRepositoryTest.java.bak"
+```
+
+Dosyanın içeriğini geçici olarak aşağıdaki gibi değiştirelim. Test, **PostgresOutboxRepositoryTest** sınıfındaki testin aynısı. Tek fark veritabanının `TestDatabases.h2()` ile oluşturulması.
+
+```java
+package com.lectures.business.design.sales.persistence;
+
+import jakarta.persistence.EntityManager;
+import java.time.Clock;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.Test;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class JpaOutboxRepositoryTest extends OutboxRepositoryContract {
+
+    private static final Clock CLOCK = Clock.fixed(T0, ZoneOffset.UTC);
+
+    @Override
+    protected OutboxRepository createOutbox() {
+        JpaUnit unit = JpaUnit.on(TestDatabases.h2());
+        return unit.transactional(OutboxRepository.class, new JpaOutboxRepository(unit.entityManager(), CLOCK));
+    }
+
+    @Test
+    void claimsSkipLockedRowsOnH2() {
+        DataSource database = TestDatabases.h2();
+        JpaUnit first = JpaUnit.on(database);
+        JpaUnit second = JpaUnit.on(database);
+        first.transactional(OutboxRepository.class, new JpaOutboxRepository(first.entityManager(), CLOCK))
+                .append(List.of(confirmed(10248), cancelled(10248), confirmed(10249)));
+
+        EntityManager one = first.entityManager();
+        EntityManager two = second.entityManager();
+        one.getTransaction().begin();
+        two.getTransaction().begin();
+        try {
+            Optional<OutboxMessage> claimedByOne = new JpaOutboxRepository(one, CLOCK).claimNext(T0);
+            Optional<OutboxMessage> claimedByTwo = new JpaOutboxRepository(two, CLOCK).claimNext(T0);
+
+            assertThat(claimedByOne).map(OutboxRepositoryContract::orderOf).contains(10248);
+            assertThat(claimedByTwo).map(OutboxRepositoryContract::orderOf).contains(10249);
+        } finally {
+            one.getTransaction().rollback();
+            two.getTransaction().rollback();
+        }
+    }
+}
+```
+
+Şimdi sadece bu test sınıfını çalıştıralım.
+
+```powershell
+mvn -pl sales -am test "-Dtest=JpaOutboxRepositoryTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+```
+
+Sözleşmeden gelen 7 test geçecek, `claimsSkipLockedRowsOnH2` ise kırılacak.
+
+![Broken H2 test](./images/week_16_04.png)
+
+Hata 39. satırdaki ikinci **assertThat** çağrısından geliyor. Birinci transaction 10248'i almış, ikinci transaction ise 10249'u alması gerekirken boş dönmüş. Durumu anladığımızı düşünüyorum. Şimdi dosyayı eski haline döndürelim ve sınıfın tekrar geçtiğini görelim.
+
+```powershell
+Copy-Item "$env:TEMP\JpaOutboxRepositoryTest.java.bak" $test -Force
+mvn -pl sales -am test "-Dtest=JpaOutboxRepositoryTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+```
+
+Bu sefer `Tests run: 7, Failures: 0` görmemiz gerekiyor.
+
+![H2 succeded test](./images/week_16_05.png)
+
+#### Testleri Çalıştıralım
+
+Bölümdeki testleri Docker ortamı ayaktayken çalıştırmakta yarar var.
+
+```powershell
+cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+mvn clean install
+mvn -pl sales -am test "-Dtest=*OutboxRepositoryTest,OutboxDeliveryTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+```
+
+![Postgres test completed](./images/week_16_06.png)
+
+**PostgresOutboxRepositoryTest** testlerine özellikle dikkat edelim. Docker çalışmıyorsa bu sınıfın testleri hata vermez, atlanır *(skipped)*. Bu durumda `SKIP LOCKED` davranışı hiç doğrulanmamış olur ve testlerin geçmesi bizi yanıltır.
+
+Docker çalışırken ki durum;
+
+![Docker is up and tests are correct](./images/week_16_07.png)
+
+Docker ortamını durduruğumuzda ise testlerin atlandığını görmeliyiz.
+
+![Docker is down and tests are skipped](./images/week_16_08.png)
+
+#### İsteğe Bağlı: psql ile Gözlemlemek
+
+Aynı davranışı Java olmadan, PostgreSQL'e iki ayrı oturumla bağlanarak da görebiliriz. Bunu denerken gerçek outbox tablosunu kirletmeyelim. Yeni ve geçici bir tablo oluşturalım.
+
+```powershell
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "CREATE TABLE demo_queue (id INT PRIMARY KEY, order_id INT NOT NULL, delivered BOOLEAN NOT NULL DEFAULT FALSE); INSERT INTO demo_queue (id, order_id) VALUES (1, 10248), (2, 10248), (3, 10249);"
+```
+
+İki ayrı terminal açıp ikisinde de **psql** oturumu başlatalım.
+
+```powershell
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres
+```
+
+Önce birinci, sonra ikinci terminalde aşağıdaki komutları çalıştıralım. Sorgu **claimNext** sorgusunun sadeleştirilmiş hali. `BEGIN` ile başlattığımız transaction'ları şimdilik kapatmıyoruz.
+
+```sql
+BEGIN;
+SELECT * FROM demo_queue q
+WHERE NOT q.delivered
+  AND NOT EXISTS (SELECT 1 FROM demo_queue e WHERE e.order_id = q.order_id AND NOT e.delivered AND e.id < q.id)
+ORDER BY q.id LIMIT 1
+FOR UPDATE SKIP LOCKED;
+```
+
+Birinci terminal 1 numaralı satırı *(10248)*, ikinci terminal 3 numaralı satırı *(10249)* döndürmeli. Testteki iki transaction davranışının aynısı olduğunu yorumlamaya çalışalım.
+
+![Postgresql test](./images/week_16_09.png)
+
+Denemeyi bitirince iki terminalde de `ROLLBACK;` ve `\q` yazıp geçici tabloyu silelim.
+
+```powershell
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "DROP TABLE demo_queue"
+```
+
+### Payara Üzerinde: Kaybolmayan Bildirim
+
+Yukarıda yapmış olduğumuz denemeler sonrası payara başlatıp açılış loglarını incelemekte yarar var. Özellikle `outbox dispatcher scheduled` satırının hemen ardından gelen ifadeler incelemeye değer.
+
+```powershell
+cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+mvn clean install
+java -jar C:\payara-micro\payara-micro-7.2026.8.jar --nocluster --systemProperties payara\local.properties --deploy app\target\sales.war
+```
+
+![After outbox dispatcher scheduled](./images/week_16_10.png)
+
+Şu ana kadarki denemeler sırasında kuyruğa giren siparişlere ait bildirimlerin gittiğini görebiliriz. Event'ler o zamandan beri outbox tablosunda bekliyordu. Race Condition testleri sırasında kullandığım betik tarafından üretilen olayların da aynı turda teslim edildiğini gözlemleyebiliriz.
+
+Şimdi bölümün başındaki denemeyi tekrar etmekte fayda var. Sipariş oluşturup onaylayalım, bildirim servisini kapatıp siparişi kargolayalım. Bu sefer servisi hemen açmayalım.
+
+```powershell
+cd C:\Users\burak\Development\study-notes\src\week16-transactional-outbox
+$base = "http://localhost:8080/sales/api/orders"
+$body = '{"customerId":"VINET","lines":[{"productId":11,"unitPrice":14.00,"quantity":1}]}'
+$id = ($body | curl.exe -s -X POST $base -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json).orderId
+curl.exe -s -X POST "$base/$id/confirm"
+New-Item payara\notifier-down -ItemType File
+curl.exe -s -X POST "$base/$id/ship"
+```
+
+Yaklaşık yarım dakika bekleyip outbox'a bakalım.
+
+```powershell
+docker exec -it java-study-notes-postgres psql -U johndoe -d postgres -c "SELECT seq_no, event_type, attempts, next_attempt_at, published_at, last_error FROM outbox WHERE aggregate_id = '$id' ORDER BY seq_no"
+```
+
+![Investigate outbox result 1](./images/week_16_11.png)
+
+**OrderConfirmed** olayı hemen teslim edilirken **OrderShipped** olayı birkaç kez denendi ve halen daha bekliyor. Şimdi servisi açalım ve bir süre sonra tekrar bakalım.
+
+```powershell
+Remove-Item payara\notifier-down
+```
+
+Denemeler sırasındaki bekleme süresine göre outbox tablosundaki `next_attempt_at` zamanları belirli bir düzeni takip ediyor. Her başarısız denemeden sonra bekleme süresi iki katına çıkıyor ve gönderici belirli aralıklarla çalıştığı için denemeler bu sürelerden sonraki ilk tura denk geliyor. Dolayısıyla uzun süre beklemiş olabilirsiniz ama sonuçta aşağıdaki ekran görüntüsünde olduğu gibi kalan mesakın da iletildiğini görmeliyiz. Özellikle `published_at` alanının dolu olması gerekiyor.
+
+![Investigate outbox result 2](./images/week_16_12.png)
+
+> Log'daki `next try at` zamanları UTC *(`Z`)*, Payara'nın satır zamanları ise yerel saat *(+03:00)* türünden. Bu yüzden arada 3 saatlik fark var.
+
+Bu arada loglarda başka bir sorun daha gözlemlenebilir. `... shipped on 2026-12-07` satırının defalarca yazıldığını fark edebiliriz. Aynı olayın iki gözlemcisi var. **OrderActivityLog** her denemede başarılı olurken **ShipmentNotificationHandler** ise birkaç sefer üst üste başarısız oldu. Mesaj bir bütün olarak tekrar denendiği için başarılı olan gözlemci de her seferinde tekrar çalışmış görünüyor. Outbox, *"en az bir kez"* *(at-least-once)* teslimat garantisi verirken, *"tam olarak bir kez"* *(exactly-once)* şeklinde bir garanti vermiyor. Bir log satırının tekrar yazılması okunurluğu zorlaştırması ve log tablosunu şişirmesi dışında zararsız diyebiliriz lakin müşteriye iki kez SMS gönderilmesi ya da bir faturanın iki kez kesilmesi ciddi sonuçlara neden olurdu. Bir sonraki adımda alıcıları bu duruma karşı korunacak şekilde **idempotent** hale getirmenin yolunu ele alacağız.
+
 // DEVAM EDECEK
 
 <!-- nav:bottom:start -->
