@@ -19,6 +19,7 @@ import com.tngtech.archunit.lang.ArchCondition;
 import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.ConditionEvents;
 import com.tngtech.archunit.lang.SimpleConditionEvent;
+import jakarta.enterprise.event.Event;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.event.TransactionPhase;
 import jakarta.persistence.Embeddable;
@@ -197,11 +198,6 @@ class ArchitectureTest {
             .orShould().callMethod(Connection.class, "rollback")
             .orShould().callMethod(Connection.class, "setAutoCommit", boolean.class);
 
-    @ArchTest
-    static final ArchRule domain_event_observers_wait_for_commit = methods()
-            .that().areDeclaredInClassesThat().resideInAPackage("..sales..")
-            .should(observeDomainEventsOnlyAfterSuccess());
-
     // ADR-0011 JPA persistence
     @ArchTest
     static final ArchRule jpa_stays_in_persistence = noClasses()
@@ -230,14 +226,24 @@ class ArchitectureTest {
             .that().resideOutsideOfPackages("..sales.rest..", "..sales.persistence..")
             .should().dependOnClassesThat().resideInAPackage("jakarta.json..");
 
-    private static ArchCondition<JavaMethod> observeDomainEventsOnlyAfterSuccess() {
-        return new ArchCondition<>("observe domain events only after a successful commit") {
+    @ArchTest
+    static final ArchRule domain_event_observers_run_inside_delivery = methods()
+            .that().areDeclaredInClassesThat().resideInAPackage("..sales..")
+            .should(observeDomainEventsOnlyDuring(TransactionPhase.IN_PROGRESS));
+
+    @ArchTest
+    static final ArchRule only_outbox_delivery_fires_domain_events = noClasses()
+            .that().doNotHaveSimpleName("OutboxDelivery")
+            .should().dependOnClassesThat().belongToAnyOf(Event.class);
+
+    private static ArchCondition<JavaMethod> observeDomainEventsOnlyDuring(TransactionPhase phase) {
+        return new ArchCondition<>("observe domain events only during " + phase) {
             @Override
             public void check(JavaMethod method, ConditionEvents events) {
                 for (JavaParameter parameter : method.getParameters()) {
                     parameter.tryGetAnnotationOfType(Observes.class)
                             .filter(observes -> parameter.getRawType().isAssignableTo(DomainEvent.class))
-                            .filter(observes -> observes.during() != TransactionPhase.AFTER_SUCCESS)
+                            .filter(observes -> observes.during() != phase)
                             .ifPresent(observes -> events.add(SimpleConditionEvent.violated(method,
                             method.getFullName() + " observes " + parameter.getRawType().getSimpleName()
                             + " during " + observes.during())));

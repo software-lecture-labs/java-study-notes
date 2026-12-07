@@ -6,14 +6,13 @@ import com.lectures.business.design.sales.domain.OrderEvent;
 import com.lectures.business.design.sales.domain.OrderShipped;
 import jakarta.enterprise.context.Dependent;
 import jakarta.enterprise.event.Observes;
-import jakarta.enterprise.event.TransactionPhase;
 
 @Dependent
 public final class OrderActivityLog {
 
     private static final System.Logger LOG = System.getLogger(OrderActivityLog.class.getName());
 
-    void record(@Observes(during = TransactionPhase.AFTER_SUCCESS) OrderEvent event) {
+    void record(@Observes OrderEvent event) {
         LOG.log(System.Logger.Level.INFO, describe(event));
     }
 
